@@ -75,6 +75,12 @@ if ! git rev-parse --git-dir >/dev/null 2>&1; then
     exit 1
 fi
 
+# Staging needs a working tree; a bare repository has none
+if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
+    print_error "Not inside a Git working tree"
+    exit 1
+fi
+
 # Enforce mutual exclusivity: -A cannot be used with file arguments
 if $add_all && [ $# -gt 0 ]; then
     print_error "Do not combine -A with file arguments. Use either '-A' or explicit files, not both."
@@ -139,8 +145,12 @@ else
         fi
         seen+=("$norm_file")
 
-        # Only consider untracked files
-        if git ls-files --others --exclude-standard -- "$file" >/dev/null 2>&1; then
+        # Only consider untracked files. A non-zero status means the path is
+        # outside the repository or cannot be resolved, so keep it in the list
+        # and let the per-file checks report it rather than dropping it silently.
+        rc=0
+        git ls-files --others --exclude-standard -- "$file" >/dev/null 2>&1 || rc=$?
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 128 ]; then
             unique_untracked+=("$file")
         fi
     done
@@ -148,6 +158,7 @@ fi
 
 # Process each file
 failed=0
+processed=0
 for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
     # Check if path exists and is a regular file (or symlink to one)
     if [ ! -e "$file" ] && [ ! -L "$file" ]; then
@@ -171,9 +182,18 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
 
     # Skip files excluded by .gitignore (or other exclude rules), matching
     # `git add` without -f. Staging them would fail and previously lost data.
-    if ! git ls-files --others --exclude-standard --error-unmatch \
-        -- ":(literal)$file" >/dev/null 2>&1; then
-        print_warning "File '$file' is ignored, skipping"
+    # rc 128 means Git could not resolve the path at all (e.g. outside the
+    # repository), which is an error rather than an ignore.
+    rc=0
+    git ls-files --others --exclude-standard --error-unmatch \
+        -- ":(literal)$file" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -eq 128 ]; then
+            print_error "Cannot stage '$file': not a file inside this repository"
+            failed=$((failed + 1))
+        else
+            print_warning "File '$file' is ignored, skipping"
+        fi
         continue
     fi
 
@@ -228,12 +248,17 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
     # Step 4: Restore the real content (overwriting the empty file)
     mv "$fs_backup" "$fs_file"
 
+    processed=$((processed + 1))
     print_status "✓ Staged '$file' as pure addition"
 done
 
-print_status "Done! Files are now staged as pure additions."
-print_status "Run 'git status' to see the staged empty files and unstaged real content."
-print_status "Use 'git add -p' or VS Code to selectively stage the real content."
+if [ "$processed" -gt 0 ]; then
+    print_status "Done! Files are now staged as pure additions."
+    print_status "Run 'git status' to see the staged empty files and unstaged real content."
+    print_status "Use 'git add -p' or VS Code to selectively stage the real content."
+else
+    print_warning "Nothing staged."
+fi
 
 if [ "$failed" -gt 0 ]; then
     exit 1
