@@ -51,18 +51,18 @@ EOF
 add_all=false
 while getopts ":Ah" opt; do
     case $opt in
-    A)
-        add_all=true
-        ;;
-    h)
-        usage
-        exit 0
-        ;;
-    *)
-        print_error "Unknown option: -$OPTARG"
-        usage
-        exit 1
-        ;;
+        A)
+            add_all=true
+            ;;
+        h)
+            usage
+            exit 0
+            ;;
+        *)
+            print_error "Unknown option: -$OPTARG"
+            usage
+            exit 1
+            ;;
     esac
 done
 
