@@ -120,10 +120,16 @@ else
     # (linear scan instead of an associative array to stay Bash 3.2 compatible)
     seen=()
     for file in "${files_to_process[@]}"; do
-        # Skip duplicates (string-equal paths)
+        # Normalize away leading "./" so `./a.txt` and `a.txt` de-duplicate
+        norm_file=$file
+        while [ "${norm_file#./}" != "$norm_file" ]; do
+            norm_file=${norm_file#./}
+        done
+
+        # Skip duplicates (path-equal after normalization)
         duplicate=false
         for seen_file in ${seen[@]+"${seen[@]}"}; do
-            if [ "$seen_file" = "$file" ]; then
+            if [ "$seen_file" = "$norm_file" ]; then
                 duplicate=true
                 break
             fi
@@ -131,7 +137,7 @@ else
         if $duplicate; then
             continue
         fi
-        seen+=("$file")
+        seen+=("$norm_file")
 
         # Only consider untracked files
         if git ls-files --others --exclude-standard -- "$file" >/dev/null 2>&1; then
