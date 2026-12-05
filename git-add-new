@@ -161,14 +161,28 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
 
     print_status "Processing new file: $file"
 
+    # Record the file type before replacing it, so the placeholder (and thus the
+    # staged entry) keeps the real mode instead of always becoming 100644.
+    if [ -L "$file" ]; then
+        placeholder_kind=symlink
+    elif [ -x "$file" ]; then
+        placeholder_kind=exec
+    else
+        placeholder_kind=regular
+    fi
+
     # Create a backup name that's unlikely to conflict
     backup_file="${file}.git-add-new-backup.$$"
 
     # Step 1: Move the real file to backup
     mv "$file" "$backup_file"
 
-    # Step 2: Create empty placeholder
-    touch "$file"
+    # Step 2: Create an empty placeholder of the same type
+    case $placeholder_kind in
+        symlink) ln -s '' "$file" ;;
+        exec)    touch "$file"; chmod +x "$file" ;;
+        *)       touch "$file" ;;
+    esac
 
     # Step 3: Stage the empty file
     # Restore the original first if staging fails, so a failure can never
