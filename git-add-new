@@ -174,27 +174,40 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
     # Create a backup name that's unlikely to conflict
     backup_file="${file}.git-add-new-backup.$$"
 
+    # mv/touch/chmod/ln read a leading `-` as an option, and BSD chmod rejects
+    # `--`, so give them `./`-prefixed forms for names like `-dash.txt`.
+    case $file in
+        -*)
+            fs_file="./$file"
+            fs_backup="./$backup_file"
+            ;;
+        *)
+            fs_file=$file
+            fs_backup=$backup_file
+            ;;
+    esac
+
     # Step 1: Move the real file to backup
-    mv "$file" "$backup_file"
+    mv "$fs_file" "$fs_backup"
 
     # Step 2: Create an empty placeholder of the same type
     case $placeholder_kind in
-        symlink) ln -s '' "$file" ;;
-        exec)    touch "$file"; chmod +x "$file" ;;
-        *)       touch "$file" ;;
+        symlink) ln -s '' "$fs_file" ;;
+        exec)    touch "$fs_file"; chmod +x "$fs_file" ;;
+        *)       touch "$fs_file" ;;
     esac
 
     # Step 3: Stage the empty file
     # Restore the original first if staging fails, so a failure can never
     # truncate the file or leave its content stranded in the backup.
     if ! git add -- ":(literal)$file"; then
-        mv "$backup_file" "$file"
+        mv "$fs_backup" "$fs_file"
         print_error "Failed to stage '$file', original content restored"
         continue
     fi
 
     # Step 4: Restore the real content (overwriting the empty file)
-    mv "$backup_file" "$file"
+    mv "$fs_backup" "$fs_file"
 
     print_status "✓ Staged '$file' as pure addition"
 done
