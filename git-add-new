@@ -88,6 +88,20 @@ if $add_all && [ $# -gt 0 ]; then
     exit 1
 fi
 
+# Interrupt safety: while a file sits in its backup slot (between the move and
+# the restore), a signal would otherwise leave the working-tree file empty.
+# Track the in-flight pair and put it back if the script is interrupted.
+pending_src=''
+pending_dst=''
+restore_pending() {
+    if [ -n "$pending_src" ] && [ -e "$pending_src" ]; then
+        mv "$pending_src" "$pending_dst"
+    fi
+}
+trap restore_pending EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Build the list of files to process (will be de-duplicated later)
 files_to_process=()
 
@@ -225,7 +239,11 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
             ;;
     esac
 
-    # Step 1: Move the real file to backup
+    # Step 1: Move the real file to backup.
+    # Set the pending pair first, so a signal arriving during the move (bash
+    # defers traps until the foreground command returns) can still restore it.
+    pending_src=$fs_backup
+    pending_dst=$fs_file
     mv "$fs_file" "$fs_backup"
 
     # Step 2: Create an empty placeholder of the same type
@@ -240,6 +258,7 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
     # truncate the file or leave its content stranded in the backup.
     if ! git add -- ":(literal)$file"; then
         mv "$fs_backup" "$fs_file"
+        pending_src=''
         print_error "Failed to stage '$file', original content restored"
         failed=$((failed + 1))
         continue
@@ -247,6 +266,7 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
 
     # Step 4: Restore the real content (overwriting the empty file)
     mv "$fs_backup" "$fs_file"
+    pending_src=''
 
     processed=$((processed + 1))
     print_status "✓ Staged '$file' as pure addition"
