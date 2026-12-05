@@ -99,6 +99,10 @@ done
 
 # Ensure we have something to process
 if [ ${#files_to_process[@]} -eq 0 ]; then
+    if $add_all; then
+        print_warning "No untracked files to add."
+        exit 0
+    fi
     print_error "No files provided. Specify files or use -A to add all untracked files."
     print_error "Examples:"
     print_error "  git add-new -A"
@@ -137,10 +141,18 @@ else
 fi
 
 # Process each file
+failed=0
 for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
-    # Check if file exists
-    if [ ! -f "$file" ]; then
+    # Check if path exists and is a regular file (or symlink to one)
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
         print_error "File does not exist: $file"
+        failed=$((failed + 1))
+        continue
+    fi
+
+    if [ -d "$file" ] && [ ! -L "$file" ]; then
+        print_error "Not a file: $file"
+        failed=$((failed + 1))
         continue
     fi
 
@@ -203,6 +215,7 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
     if ! git add -- ":(literal)$file"; then
         mv "$fs_backup" "$fs_file"
         print_error "Failed to stage '$file', original content restored"
+        failed=$((failed + 1))
         continue
     fi
 
@@ -215,3 +228,7 @@ done
 print_status "Done! Files are now staged as pure additions."
 print_status "Run 'git status' to see the staged empty files and unstaged real content."
 print_status "Use 'git add -p' or VS Code to selectively stage the real content."
+
+if [ "$failed" -gt 0 ]; then
+    exit 1
+fi
