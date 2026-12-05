@@ -6,6 +6,10 @@
 # This command stages new files using the "empty file trick" so they appear
 # as pure additions (all green lines) in VS Code and other diff viewers,
 # rather than showing as modified files.
+#
+# The empty version is written straight into the index as an empty blob, so the
+# working tree is never touched: a failed `git add` can no longer leave your
+# file truncated, and executables/symlinks keep their real mode.
 
 set -euo pipefail
 
@@ -43,6 +47,8 @@ Options:
 Notes:
   - Only untracked files are processed. Already tracked files are ignored to
     preserve the "pure addition" behavior. Use regular `git add` for tracked files.
+  - Files excluded by .gitignore (or other exclude rules) are skipped, because
+    Git would refuse to stage them.
   - `-A` is mutually exclusive with file arguments. Do not combine `-A` with paths.
 EOF
 }
@@ -75,6 +81,12 @@ if ! git rev-parse --git-dir >/dev/null 2>&1; then
     exit 1
 fi
 
+# The index feeds paths relative to the top of the working tree, so resolve it
+if ! repo_root=$(git rev-parse --show-toplevel 2>/dev/null); then
+    print_error "Not inside a Git working tree"
+    exit 1
+fi
+
 # Enforce mutual exclusivity: -A cannot be used with file arguments
 if $add_all && [ $# -gt 0 ]; then
     print_error "Do not combine -A with file arguments. Use either '-A' or explicit files, not both."
@@ -82,7 +94,7 @@ if $add_all && [ $# -gt 0 ]; then
     exit 1
 fi
 
-# Build the list of files to process (will be de-duplicated later)
+# Build the list of files to process (will be normalized and de-duplicated later)
 files_to_process=()
 
 # If -A is set, collect all untracked files (respects .gitignore)
@@ -99,6 +111,10 @@ done
 
 # Ensure we have something to process
 if [ ${#files_to_process[@]} -eq 0 ]; then
+    if $add_all; then
+        print_warning "No untracked files to add."
+        exit 0
+    fi
     print_error "No files provided. Specify files or use -A to add all untracked files."
     print_error "Examples:"
     print_error "  git add-new -A"
@@ -106,70 +122,139 @@ if [ ${#files_to_process[@]} -eq 0 ]; then
     exit 1
 fi
 
-# Build list of files to process per mode
-unique_untracked=()
-if $add_all; then
-    # -A mode: git already returns untracked files; no dedup necessary
-    unique_untracked=("${files_to_process[@]}")
-else
-    # Positional-args mode: de-duplicate and only keep untracked files
-    # (linear scan instead of an associative array to stay Bash 3.2 compatible)
-    seen=()
-    for file in "${files_to_process[@]}"; do
-        # Skip duplicates (string-equal paths)
-        duplicate=false
-        for seen_file in ${seen[@]+"${seen[@]}"}; do
-            if [ "$seen_file" = "$file" ]; then
-                duplicate=true
-                break
-            fi
-        done
-        if $duplicate; then
-            continue
-        fi
-        seen+=("$file")
+# Scratch file used to read NUL-separated Git output safely
+tmp_paths=$(mktemp "${TMPDIR:-/tmp}/git-add-new.XXXXXX")
+trap 'rm -f "$tmp_paths"' EXIT
 
-        # Only consider untracked files
-        if git ls-files --others --exclude-standard -- "$file" >/dev/null 2>&1; then
-            unique_untracked+=("$file")
-        fi
-    done
+# Blob for the empty file that gets staged, created on first use so that a run
+# that only skips files does not litter the object database
+empty_blob=''
+
+# Git only records the executable bit when it trusts the filesystem
+trust_exec=true
+if [ "$(git config --bool core.filemode 2>/dev/null || echo true)" = "false" ]; then
+    trust_exec=false
 fi
 
-# Process each file
-for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
-    # Check if file exists
-    if [ ! -f "$file" ]; then
+processed=0
+skipped=0
+failed=0
+
+# Paths already seen after normalization (linear scan keeps Bash 3.2 compatible)
+seen_paths=()
+
+for file in ${files_to_process[@]+"${files_to_process[@]}"}; do
+    # Reject missing paths and directories before touching the index
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
         print_error "File does not exist: $file"
+        failed=$((failed + 1))
         continue
     fi
 
-    # If file has become tracked for any reason, skip to preserve pure addition
-    if git ls-files --error-unmatch "$file" >/dev/null 2>&1; then
-        print_warning "File '$file' is already tracked, skipping to preserve pure addition behavior"
+    if [ -d "$file" ] && [ ! -L "$file" ]; then
+        print_error "Not a regular file: $file"
+        failed=$((failed + 1))
         continue
     fi
 
-    print_status "Processing new file: $file"
+    # Resolve the path Git knows about. Each probe uses a literal pathspec, so
+    # names like `*.log` or `-dash.txt` are matched as the literal file names
+    # they are, and `--error-unmatch` makes "did this match anything?" reliable
+    # (a plain `ls-files` exits 0 even when nothing matched).
+    rc=0
+    git ls-files --others --full-name -z --error-unmatch \
+        -- ":(literal)$file" >"$tmp_paths" 2>/dev/null || rc=$?
 
-    # Create a backup name that's unlikely to conflict
-    backup_file="${file}.git-add-new-backup.$$"
+    if [ "$rc" -eq 0 ]; then
+        already_tracked=false
+        rel_path=''
+        IFS= read -r -d '' rel_path <"$tmp_paths" || true
+    else
+        # Not untracked; it may still resolve if it is already in the index
+        rc_cached=0
+        git ls-files --cached --full-name -z --error-unmatch \
+            -- ":(literal)$file" >"$tmp_paths" 2>/dev/null || rc_cached=$?
+        if [ "$rc_cached" -ne 0 ]; then
+            print_error "Cannot stage '$file': not a file inside this repository"
+            failed=$((failed + 1))
+            continue
+        fi
+        already_tracked=true
+        rel_path=''
+        IFS= read -r -d '' rel_path <"$tmp_paths" || true
+    fi
 
-    # Step 1: Move the real file to backup
-    mv "$file" "$backup_file"
+    if [ -z "$rel_path" ]; then
+        print_error "Could not resolve repository path for: $file"
+        failed=$((failed + 1))
+        continue
+    fi
 
-    # Step 2: Create empty placeholder
-    touch "$file"
+    # De-duplicate on the resolved path, so `./a.txt` and `a.txt` count once
+    duplicate=false
+    for seen_path in ${seen_paths[@]+"${seen_paths[@]}"}; do
+        if [ "$seen_path" = "$rel_path" ]; then
+            duplicate=true
+            break
+        fi
+    done
+    if $duplicate; then
+        continue
+    fi
+    seen_paths+=("$rel_path")
 
-    # Step 3: Stage the empty file
-    git add "$file"
+    if $already_tracked; then
+        print_warning "File '$rel_path' is already tracked, skipping to preserve pure addition behavior"
+        skipped=$((skipped + 1))
+        continue
+    fi
 
-    # Step 4: Restore the real content (overwriting the empty file)
-    mv "$backup_file" "$file"
+    # An untracked path can still be excluded by .gitignore, and Git would then
+    # refuse to stage it, so probe with the standard exclude rules as well
+    if ! git ls-files --others --exclude-standard --full-name -z --error-unmatch \
+        -- ":(literal)$file" >/dev/null 2>&1; then
+        print_warning "File '$rel_path' is ignored, skipping (remove the ignore rule or use 'git add -f')"
+        skipped=$((skipped + 1))
+        continue
+    fi
 
-    print_status "✓ Staged '$file' as pure addition"
+    # Pick the mode Git would record for this file, so staging the empty blob
+    # does not introduce a spurious mode change
+    if [ -L "$file" ]; then
+        mode=120000
+    elif [ -x "$file" ] && $trust_exec; then
+        mode=100755
+    else
+        mode=100644
+    fi
+
+    print_status "Processing new file: $rel_path"
+
+    if [ -z "$empty_blob" ]; then
+        empty_blob=$(git hash-object -w --stdin </dev/null)
+    fi
+
+    # Stage an empty blob for the path: index gets a zero-length file, the
+    # working tree keeps the real content (which then shows as unstaged additions)
+    if printf '%s %s\t%s\0' "$mode" "$empty_blob" "$rel_path" \
+        | git -C "$repo_root" update-index -z --add --index-info; then
+        print_status "✓ Staged '$rel_path' as pure addition"
+        processed=$((processed + 1))
+    else
+        print_error "Failed to stage '$rel_path'"
+        failed=$((failed + 1))
+    fi
 done
 
-print_status "Done! Files are now staged as pure additions."
-print_status "Run 'git status' to see the staged empty files and unstaged real content."
-print_status "Use 'git add -p' or VS Code to selectively stage the real content."
+if [ $processed -gt 0 ]; then
+    print_status "Done! $processed file(s) staged as pure additions."
+    print_status "Run 'git status' to see the staged empty files and unstaged real content."
+    print_status "Use 'git add -p' or VS Code to selectively stage the real content."
+elif [ $failed -eq 0 ]; then
+    print_warning "Nothing staged."
+fi
+
+if [ $failed -gt 0 ]; then
+    print_error "$failed file(s) could not be processed."
+    exit 1
+fi

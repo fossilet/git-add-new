@@ -8,9 +8,9 @@ repository.
 `git-add-new` is a Git plugin that stages new (untracked) files as pure
 additions using the "empty file trick":
 
-1. Move file to backup
-2. Create empty file and stage it (`git add`)
-3. Restore the original file content (now shows as unstaged additions)
+1. Write an empty blob into the index for the path (`git update-index`)
+2. Leave the real file untouched in the working tree (now shows as unstaged
+   additions)
 
 This makes new files appear as all-green additions in diff viewers instead of
 "modified" files.
@@ -41,8 +41,13 @@ Key logic:
 - Parses `-A` flag for "add all untracked" mode
 - Uses `git ls-files --others --exclude-standard -z` to find untracked files
   (respects `.gitignore`)
-- Skips already-tracked files to preserve pure-addition behavior
-- Processes files one-by-one with the backup/empty/restore cycle
+- Skips already-tracked and ignored files to preserve pure-addition behavior
+- Stages each file by writing an empty blob into the index with
+  `git update-index --index-info`; the working tree file is never moved or
+  rewritten, so a failure cannot truncate it and file modes are preserved
+- Passes every path as a literal pathspec (`:(literal)`) and relies on
+  `--error-unmatch`, since plain `git ls-files -- <path>` exits 0 even when
+  nothing matched
 
 ## File Structure
 
