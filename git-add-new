@@ -150,6 +150,14 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
         continue
     fi
 
+    # Skip files excluded by .gitignore (or other exclude rules), matching
+    # `git add` without -f. Staging them would fail and previously lost data.
+    if ! git ls-files --others --exclude-standard --error-unmatch \
+        -- ":(literal)$file" >/dev/null 2>&1; then
+        print_warning "File '$file' is ignored, skipping"
+        continue
+    fi
+
     print_status "Processing new file: $file"
 
     # Create a backup name that's unlikely to conflict
@@ -162,7 +170,13 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
     touch "$file"
 
     # Step 3: Stage the empty file
-    git add "$file"
+    # Restore the original first if staging fails, so a failure can never
+    # truncate the file or leave its content stranded in the backup.
+    if ! git add -- "$file"; then
+        mv "$backup_file" "$file"
+        print_error "Failed to stage '$file', original content restored"
+        continue
+    fi
 
     # Step 4: Restore the real content (overwriting the empty file)
     mv "$backup_file" "$file"
