@@ -51,18 +51,18 @@ EOF
 add_all=false
 while getopts ":Ah" opt; do
     case $opt in
-        A)
-            add_all=true
-            ;;
-        h)
-            usage
-            exit 0
-            ;;
-        *)
-            print_error "Unknown option: -$OPTARG"
-            usage
-            exit 1
-            ;;
+    A)
+        add_all=true
+        ;;
+    h)
+        usage
+        exit 0
+        ;;
+    *)
+        print_error "Unknown option: -$OPTARG"
+        usage
+        exit 1
+        ;;
     esac
 done
 
@@ -144,8 +144,9 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
         continue
     fi
 
-    # If file has become tracked for any reason, skip to preserve pure addition
-    if git ls-files --error-unmatch "$file" >/dev/null 2>&1; then
+    # If file has become tracked for any reason, skip to preserve pure addition.
+    # The literal pathspec keeps names like `a*.txt` from glob-matching others.
+    if git ls-files --error-unmatch -- ":(literal)$file" >/dev/null 2>&1; then
         print_warning "File '$file' is already tracked, skipping to preserve pure addition behavior"
         continue
     fi
@@ -172,7 +173,7 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
     # Step 3: Stage the empty file
     # Restore the original first if staging fails, so a failure can never
     # truncate the file or leave its content stranded in the backup.
-    if ! git add -- "$file"; then
+    if ! git add -- ":(literal)$file"; then
         mv "$backup_file" "$file"
         print_error "Failed to stage '$file', original content restored"
         continue
