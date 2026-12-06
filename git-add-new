@@ -213,11 +213,38 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
 
     print_status "Processing new file: $file"
 
+    # Symlinks need special handling: Git records the target as the blob
+    # content, and we want an empty staged blob. A placeholder symlink cannot
+    # be used portably because GNU/Linux refuses to create one with an empty
+    # target ("ln -s '' link" fails with ENOENT), so stage the empty blob
+    # straight into the index instead, leaving the working tree untouched.
+    if [ -L "$file" ]; then
+        rel_path=''
+        IFS= read -r -d '' rel_path < <(
+            git ls-files --others --exclude-standard --full-name -z \
+                -- ":(literal)$file" 2>/dev/null
+        ) || true
+        if [ -z "$rel_path" ]; then
+            print_error "Could not resolve repository path for: $file"
+            failed=$((failed + 1))
+            continue
+        fi
+        empty_blob=$(git hash-object -w --stdin </dev/null)
+        top_level=$(git rev-parse --show-toplevel)
+        if git -C "$top_level" update-index --add \
+            --cacheinfo "120000,$empty_blob,$rel_path"; then
+            processed=$((processed + 1))
+            print_status "✓ Staged '$file' as pure addition"
+        else
+            print_error "Failed to stage '$file'"
+            failed=$((failed + 1))
+        fi
+        continue
+    fi
+
     # Record the file type before replacing it, so the placeholder (and thus the
     # staged entry) keeps the real mode instead of always becoming 100644.
-    if [ -L "$file" ]; then
-        placeholder_kind='symlink'
-    elif [ -x "$file" ]; then
+    if [ -x "$file" ]; then
         placeholder_kind='exec'
     else
         placeholder_kind='regular'
@@ -246,9 +273,8 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
     pending_dst=$fs_file
     mv "$fs_file" "$fs_backup"
 
-    # Step 2: Create an empty placeholder of the same type
+    # Step 2: Create an empty placeholder, preserving the executable bit
     case $placeholder_kind in
-        symlink) ln -s '' "$fs_file" ;;
         exec)    touch "$fs_file"; chmod +x "$fs_file" ;;
         *)       touch "$fs_file" ;;
     esac
