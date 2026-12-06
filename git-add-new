@@ -75,12 +75,32 @@ if ! git rev-parse --git-dir >/dev/null 2>&1; then
     exit 1
 fi
 
+# Staging needs a working tree; a bare repository has none
+if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
+    print_error "Not inside a Git working tree"
+    exit 1
+fi
+
 # Enforce mutual exclusivity: -A cannot be used with file arguments
 if $add_all && [ $# -gt 0 ]; then
     print_error "Do not combine -A with file arguments. Use either '-A' or explicit files, not both."
     usage
     exit 1
 fi
+
+# Interrupt safety: while a file sits in its backup slot (between the move and
+# the restore), a signal would otherwise leave the working-tree file empty.
+# Track the in-flight pair and put it back if the script is interrupted.
+pending_src=''
+pending_dst=''
+restore_pending() {
+    if [ -n "$pending_src" ] && [ -e "$pending_src" ]; then
+        mv "$pending_src" "$pending_dst"
+    fi
+}
+trap restore_pending EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Build the list of files to process (will be de-duplicated later)
 files_to_process=()
@@ -99,6 +119,10 @@ done
 
 # Ensure we have something to process
 if [ ${#files_to_process[@]} -eq 0 ]; then
+    if $add_all; then
+        print_warning "No untracked files to add."
+        exit 0
+    fi
     print_error "No files provided. Specify files or use -A to add all untracked files."
     print_error "Examples:"
     print_error "  git add-new -A"
@@ -116,10 +140,16 @@ else
     # (linear scan instead of an associative array to stay Bash 3.2 compatible)
     seen=()
     for file in "${files_to_process[@]}"; do
-        # Skip duplicates (string-equal paths)
+        # Normalize away leading "./" so `./a.txt` and `a.txt` de-duplicate
+        norm_file=$file
+        while [ "${norm_file#./}" != "$norm_file" ]; do
+            norm_file=${norm_file#./}
+        done
+
+        # Skip duplicates (path-equal after normalization)
         duplicate=false
         for seen_file in ${seen[@]+"${seen[@]}"}; do
-            if [ "$seen_file" = "$file" ]; then
+            if [ "$seen_file" = "$norm_file" ]; then
                 duplicate=true
                 break
             fi
@@ -127,49 +157,155 @@ else
         if $duplicate; then
             continue
         fi
-        seen+=("$file")
+        seen+=("$norm_file")
 
-        # Only consider untracked files
-        if git ls-files --others --exclude-standard -- "$file" >/dev/null 2>&1; then
+        # Only consider untracked files. A non-zero status means the path is
+        # outside the repository or cannot be resolved, so keep it in the list
+        # and let the per-file checks report it rather than dropping it silently.
+        rc=0
+        git ls-files --others --exclude-standard -- "$file" >/dev/null 2>&1 || rc=$?
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 128 ]; then
             unique_untracked+=("$file")
         fi
     done
 fi
 
 # Process each file
+failed=0
+processed=0
 for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
-    # Check if file exists
-    if [ ! -f "$file" ]; then
+    # Check if path exists and is a regular file (or symlink to one)
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
         print_error "File does not exist: $file"
+        failed=$((failed + 1))
         continue
     fi
 
-    # If file has become tracked for any reason, skip to preserve pure addition
-    if git ls-files --error-unmatch "$file" >/dev/null 2>&1; then
+    if [ -d "$file" ] && [ ! -L "$file" ]; then
+        print_error "Not a file: $file"
+        failed=$((failed + 1))
+        continue
+    fi
+
+    # If file has become tracked for any reason, skip to preserve pure addition.
+    # The literal pathspec keeps names like `a*.txt` from glob-matching others.
+    if git ls-files --error-unmatch -- ":(literal)$file" >/dev/null 2>&1; then
         print_warning "File '$file' is already tracked, skipping to preserve pure addition behavior"
+        continue
+    fi
+
+    # Skip files excluded by .gitignore (or other exclude rules), matching
+    # `git add` without -f. Staging them would fail and previously lost data.
+    # rc 128 means Git could not resolve the path at all (e.g. outside the
+    # repository), which is an error rather than an ignore.
+    rc=0
+    git ls-files --others --exclude-standard --error-unmatch \
+        -- ":(literal)$file" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -eq 128 ]; then
+            print_error "Cannot stage '$file': not a file inside this repository"
+            failed=$((failed + 1))
+        else
+            print_warning "File '$file' is ignored, skipping"
+        fi
         continue
     fi
 
     print_status "Processing new file: $file"
 
+    # Symlinks need special handling: Git records the target as the blob
+    # content, and we want an empty staged blob. A placeholder symlink cannot
+    # be used portably because GNU/Linux refuses to create one with an empty
+    # target ("ln -s '' link" fails with ENOENT), so stage the empty blob
+    # straight into the index instead, leaving the working tree untouched.
+    if [ -L "$file" ]; then
+        rel_path=''
+        IFS= read -r -d '' rel_path < <(
+            git ls-files --others --exclude-standard --full-name -z \
+                -- ":(literal)$file" 2>/dev/null
+        ) || true
+        if [ -z "$rel_path" ]; then
+            print_error "Could not resolve repository path for: $file"
+            failed=$((failed + 1))
+            continue
+        fi
+        empty_blob=$(git hash-object -w --stdin </dev/null)
+        top_level=$(git rev-parse --show-toplevel)
+        if git -C "$top_level" update-index --add \
+            --cacheinfo "120000,$empty_blob,$rel_path"; then
+            processed=$((processed + 1))
+            print_status "✓ Staged '$file' as pure addition"
+        else
+            print_error "Failed to stage '$file'"
+            failed=$((failed + 1))
+        fi
+        continue
+    fi
+
+    # Record the file type before replacing it, so the placeholder (and thus the
+    # staged entry) keeps the real mode instead of always becoming 100644.
+    if [ -x "$file" ]; then
+        placeholder_kind='exec'
+    else
+        placeholder_kind='regular'
+    fi
+
     # Create a backup name that's unlikely to conflict
     backup_file="${file}.git-add-new-backup.$$"
 
-    # Step 1: Move the real file to backup
-    mv "$file" "$backup_file"
+    # mv/touch/chmod/ln read a leading `-` as an option, and BSD chmod rejects
+    # `--`, so give them `./`-prefixed forms for names like `-dash.txt`.
+    case $file in
+        -*)
+            fs_file="./$file"
+            fs_backup="./$backup_file"
+            ;;
+        *)
+            fs_file=$file
+            fs_backup=$backup_file
+            ;;
+    esac
 
-    # Step 2: Create empty placeholder
-    touch "$file"
+    # Step 1: Move the real file to backup.
+    # Set the pending pair first, so a signal arriving during the move (bash
+    # defers traps until the foreground command returns) can still restore it.
+    pending_src=$fs_backup
+    pending_dst=$fs_file
+    mv "$fs_file" "$fs_backup"
+
+    # Step 2: Create an empty placeholder, preserving the executable bit
+    case $placeholder_kind in
+        exec)    touch "$fs_file"; chmod +x "$fs_file" ;;
+        *)       touch "$fs_file" ;;
+    esac
 
     # Step 3: Stage the empty file
-    git add "$file"
+    # Restore the original first if staging fails, so a failure can never
+    # truncate the file or leave its content stranded in the backup.
+    if ! git add -- ":(literal)$file"; then
+        mv "$fs_backup" "$fs_file"
+        pending_src=''
+        print_error "Failed to stage '$file', original content restored"
+        failed=$((failed + 1))
+        continue
+    fi
 
     # Step 4: Restore the real content (overwriting the empty file)
-    mv "$backup_file" "$file"
+    mv "$fs_backup" "$fs_file"
+    pending_src=''
 
+    processed=$((processed + 1))
     print_status "✓ Staged '$file' as pure addition"
 done
 
-print_status "Done! Files are now staged as pure additions."
-print_status "Run 'git status' to see the staged empty files and unstaged real content."
-print_status "Use 'git add -p' or VS Code to selectively stage the real content."
+if [ "$processed" -gt 0 ]; then
+    print_status "Done! Files are now staged as pure additions."
+    print_status "Run 'git status' to see the staged empty files and unstaged real content."
+    print_status "Use 'git add -p' or VS Code to selectively stage the real content."
+else
+    print_warning "Nothing staged."
+fi
+
+if [ "$failed" -gt 0 ]; then
+    exit 1
+fi
