@@ -216,11 +216,11 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
     # Record the file type before replacing it, so the placeholder (and thus the
     # staged entry) keeps the real mode instead of always becoming 100644.
     if [ -L "$file" ]; then
-        placeholder_kind=symlink
+        placeholder_kind='symlink'
     elif [ -x "$file" ]; then
-        placeholder_kind=exec
+        placeholder_kind='exec'
     else
-        placeholder_kind=regular
+        placeholder_kind='regular'
     fi
 
     # Create a backup name that's unlikely to conflict
