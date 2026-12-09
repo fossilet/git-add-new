@@ -213,11 +213,22 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
 
     print_status "Processing new file: $file"
 
+    # A symlink is a single-line "file" (its target), so stage it as-is: there
+    # is nothing to blank out for line-wise review, and no placeholder needed.
+    if [ -L "$file" ]; then
+        if git add -- ":(literal)$file"; then
+            processed=$((processed + 1))
+            print_status "✓ Staged '$file' as pure addition"
+        else
+            print_error "Failed to stage '$file'"
+            failed=$((failed + 1))
+        fi
+        continue
+    fi
+
     # Record the file type before replacing it, so the placeholder (and thus the
     # staged entry) keeps the real mode instead of always becoming 100644.
-    if [ -L "$file" ]; then
-        placeholder_kind='symlink'
-    elif [ -x "$file" ]; then
+    if [ -x "$file" ]; then
         placeholder_kind='exec'
     else
         placeholder_kind='regular'
@@ -246,9 +257,8 @@ for file in ${unique_untracked[@]+"${unique_untracked[@]}"}; do
     pending_dst=$fs_file
     mv "$fs_file" "$fs_backup"
 
-    # Step 2: Create an empty placeholder of the same type
+    # Step 2: Create an empty placeholder, preserving the executable bit
     case $placeholder_kind in
-        symlink) ln -s '' "$fs_file" ;;
         exec)    touch "$fs_file"; chmod +x "$fs_file" ;;
         *)       touch "$fs_file" ;;
     esac
